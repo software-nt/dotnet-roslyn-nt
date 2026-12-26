@@ -65,6 +65,35 @@ public sealed class RpcTests
 
     [Theory]
     [InlineData("World")]
+    [InlineData("\0\r\n🌐")]
+    public async Task SeparateAnonymousPipesSupportRequestsAndClientDisconnect(string value)
+    {
+        using var clientOutput = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var serverInput = new AnonymousPipeClientStream(PipeDirection.In, clientOutput.ClientSafePipeHandle);
+        using var clientInput = new AnonymousPipeServerStream(PipeDirection.In);
+        using var serverOutput = new AnonymousPipeClientStream(PipeDirection.Out, clientInput.ClientSafePipeHandle);
+        var server = new RpcServer(serverInput, serverOutput);
+        var client = new RpcClient(clientInput, clientOutput, flushWrites: false);
+        server.AddTarget(new ObjectWithHelloMethod());
+        var serverCompletion = server.RunAsync();
+        client.Start();
+        try
+        {
+            var result = await client.InvokeAsync<string>(0, nameof(ObjectWithHelloMethod.Hello), [value], CancellationToken.None);
+            Assert.Equal("Hello " + value, result);
+            client.Shutdown();
+            Assert.Same(serverCompletion, await Task.WhenAny(serverCompletion, Task.Delay(TimeSpan.FromSeconds(10))));
+            await serverCompletion;
+        }
+        finally
+        {
+            client.Shutdown();
+            server.Shutdown();
+        }
+    }
+
+    [Theory]
+    [InlineData("World")]
     [InlineData("\0")]
     [InlineData("\r")]
     [InlineData("\n")]

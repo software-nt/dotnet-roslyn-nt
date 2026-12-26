@@ -25,7 +25,9 @@ namespace Microsoft.CodeAnalysis.MSBuild;
 /// </remarks>
 internal sealed class RpcClient
 {
-    private readonly PipeStream _stream;
+    private readonly Stream _stream;
+    private readonly Stream _receivingStream;
+    private readonly bool _flushWrites;
 
     /// <summary>
     /// A semaphore taken to synchronize all writes to <see cref="_stream"/>.
@@ -38,10 +40,16 @@ internal sealed class RpcClient
 
     private readonly CancellationTokenSource _shutdownTokenSource = new();
 
-    public RpcClient(PipeStream stream)
+    public RpcClient(PipeStream stream) : this(stream, stream, flushWrites: false)
     {
-        _stream = stream;
-        _receivingStreamReader = new StreamReader(stream, JsonSettings.StreamEncoding);
+    }
+
+    public RpcClient(Stream input, Stream output, bool flushWrites)
+    {
+        _stream = output;
+        _receivingStream = input;
+        _flushWrites = flushWrites;
+        _receivingStreamReader = new StreamReader(input, JsonSettings.StreamEncoding);
     }
 
     public event EventHandler? Disconnected;
@@ -117,6 +125,10 @@ internal sealed class RpcClient
     {
         _shutdownTokenSource.Cancel();
         _stream.Dispose();
+        if (!ReferenceEquals(_stream, _receivingStream))
+        {
+            _receivingStream.Dispose();
+        }
     }
 
     public Task InvokeAsync(int targetObject, string methodName, List<object?> parameters, CancellationToken cancellationToken)
@@ -175,6 +187,12 @@ internal sealed class RpcClient
                 // to decide it wants to flush), it might do so once the pipe has disconnected and we'll get an IOException -- even though the other
                 // process did exactly what we wanted it to! By just writing to the pipe directly we avoid any surprises here.
                 await _stream.WriteAsync(requestJsonBytes, 0, requestJsonBytes.Length, cancellationToken).ConfigureAwait(false);
+                if (_flushWrites)
+                {
+                    // Process.StandardInput can wrap a buffered FileStream.
+                    // Existing PipeStream callers retain their no-flush behavior.
+                    await _stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                }
             }
         }
         catch (OperationCanceledException)

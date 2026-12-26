@@ -29,6 +29,7 @@ internal sealed class BuildHostProcessManager : IAsyncDisposable
     private readonly ILogger? _logger;
     private readonly IBinLogPathProvider? _binaryLogPathProvider;
     private readonly int? _maxNodeCount;
+    private readonly bool _useStandardIo;
     private readonly Action<Process>? _beforeKillHungBuildHostProcess;
 
     private readonly SemaphoreSlim _gate = new(initialCount: 1);
@@ -53,6 +54,7 @@ internal sealed class BuildHostProcessManager : IAsyncDisposable
         _loggerFactory = loggerFactory;
         _logger = loggerFactory?.CreateLogger<BuildHostProcessManager>();
         _maxNodeCount = maxNodeCount;
+        _useStandardIo = Environment.OSVersion.Platform == PlatformID.Win32Windows;
         _beforeKillHungBuildHostProcess = beforeKillHungBuildHostProcess;
     }
 
@@ -118,13 +120,14 @@ internal sealed class BuildHostProcessManager : IAsyncDisposable
 
         async Task<BuildHostProcess> NoLock_GetBuildHostAsync(BuildHostProcessKind buildHostKind, string? projectOrSolutionFilePath, string? dotnetPath, CancellationToken cancellationToken)
         {
-            var pipeName = Guid.NewGuid().ToString();
+            // Win95/98 cannot create named-pipe servers or NT identities.
+            var pipeName = _useStandardIo && buildHostKind == BuildHostProcessKind.NetCore ? "--stdio" : Guid.NewGuid().ToString();
             var processStartInfo = CreateBuildHostStartInfo(buildHostKind, pipeName, dotnetPath);
 
             var process = Process.Start(processStartInfo);
             Contract.ThrowIfNull(process, "Process.Start failed to launch a process.");
 
-            var buildHostProcess = new BuildHostProcess(process, _loggerFactory, _beforeKillHungBuildHostProcess);
+            var buildHostProcess = new BuildHostProcess(process, _loggerFactory, _beforeKillHungBuildHostProcess, useStandardIo: pipeName == "--stdio");
 
             try
             {
@@ -496,7 +499,7 @@ internal sealed class BuildHostProcessManager : IAsyncDisposable
 
         private int _disposed = 0;
 
-        public BuildHostProcess(Process process, ILoggerFactory? loggerFactory, Action<Process>? beforeKillHungBuildHostProcess)
+        public BuildHostProcess(Process process, ILoggerFactory? loggerFactory, Action<Process>? beforeKillHungBuildHostProcess, bool useStandardIo)
         {
             _logger = loggerFactory?.CreateLogger($"BuildHost PID {process.Id}");
             _process = process;
@@ -505,27 +508,46 @@ internal sealed class BuildHostProcessManager : IAsyncDisposable
             _process.EnableRaisingEvents = true;
             _process.Exited += Process_Exited;
 
-            // Hook up event handlers to see stdout/stderr from the process, and then call Begin*ReadLine to start getting events
-            _process.OutputDataReceived += (_, e) => LogProcessOutput(e, "stdout");
             _process.ErrorDataReceived += (_, e) => LogProcessOutput(e, "stderr");
-            _process.BeginOutputReadLine();
             _process.BeginErrorReadLine();
+            if (!useStandardIo)
+            {
+                _process.OutputDataReceived += (_, e) => LogProcessOutput(e, "stdout");
+                _process.BeginOutputReadLine();
 
-            // Close the standard input stream so that if any build tasks were to try reading from the console, they won't deadlock waiting for input.
-            _process.StandardInput.Close();
+                // Tasks must not wait for input. The stdio host instead reserves
+                // these streams for RPC and replaces Console.In with an empty reader.
+                _process.StandardInput.Close();
+            }
         }
 
         public async Task ConnectAsync(string pipeName)
         {
-            var pipeClient = NamedPipeUtil.CreateClient(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
-            await pipeClient.ConnectAsync(timeout: 60_000).ConfigureAwait(false);
-
-            if (!NamedPipeUtil.CheckPipeConnectionOwnership(pipeClient))
+            if (pipeName == "--stdio")
             {
-                throw new Exception("Ownership of BuildHost pipe is incorrect.");
+                var ready = _process.StandardOutput.ReadLineAsync();
+                if (await Task.WhenAny(ready, Task.Delay(TimeSpan.FromSeconds(60))).ConfigureAwait(false) != ready)
+                {
+                    throw new TimeoutException("The stdio BuildHost did not become ready.");
+                }
+                if (await ready.ConfigureAwait(false) != "MSBUILD_BUILDHOST_READY")
+                {
+                    throw new IOException("The stdio BuildHost did not send its startup marker.");
+                }
+                _rpcClient = new RpcClient(_process.StandardOutput.BaseStream, _process.StandardInput.BaseStream, flushWrites: true);
             }
+            else
+            {
+                var pipeClient = NamedPipeUtil.CreateClient(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+                await pipeClient.ConnectAsync(timeout: 60_000).ConfigureAwait(false);
 
-            _rpcClient = new RpcClient(pipeClient);
+                if (!NamedPipeUtil.CheckPipeConnectionOwnership(pipeClient))
+                {
+                    throw new Exception("Ownership of BuildHost pipe is incorrect.");
+                }
+
+                _rpcClient = new RpcClient(pipeClient);
+            }
             _rpcClient.Start();
             _rpcClient.Disconnected += Process_Exited;
             _buildHost = new RemoteBuildHost(_rpcClient);

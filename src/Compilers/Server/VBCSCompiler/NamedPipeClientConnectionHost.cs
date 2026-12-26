@@ -193,7 +193,8 @@ namespace Microsoft.CodeAnalysis.CompilerServer
                     // if it ever completes. Once all of the NamedPipeServerStream for the given pipe name are
                     // disposed they will all exit the WaitForConnectionAsync method
                     var connectTask = pipeStream.WaitForConnectionAsync(cancellationToken);
-                    if (!PlatformInformation.IsWindows)
+                    // Pre-Vista Windows also needs this path: CancelIoEx is unavailable.
+                    if (!PlatformInformation.IsWindows || Environment.OSVersion.Version.Major < 6)
                     {
                         var cancelTask = Task.Delay(TimeSpan.FromMilliseconds(-1), cancellationToken);
                         var completedTask = await Task.WhenAny(new[] { connectTask, cancelTask }).ConfigureAwait(false);

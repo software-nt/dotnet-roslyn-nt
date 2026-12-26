@@ -4,6 +4,7 @@
 
 using System;
 using System.Globalization;
+using System.IO;
 using System.IO.Pipes;
 using System.Threading.Tasks;
 using Microsoft.CodeAnalysis.Shared.Utilities;
@@ -40,13 +41,31 @@ internal static class Program
 
         logger.LogInformation($"BuildHost Runtime Version: {System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription}");
 
-        var pipeServer = NamedPipeUtil.CreateServer(pipeName, PipeDirection.InOut);
-        await pipeServer.WaitForConnectionAsync().ConfigureAwait(false);
-
         RpcServer server;
         AbstractBuildHost buildHost;
 
-#if NETFRAMEWORK
+#if !NETFRAMEWORK
+        if (pipeName == "--stdio")
+        {
+            // Win95/98 have anonymous child pipes but no named-pipe servers.
+            // Keep RPC separate from managed task output and console input.
+            var input = Console.OpenStandardInput();
+            var output = Console.OpenStandardOutput();
+            Console.SetIn(TextReader.Null);
+            Console.SetOut(Console.Error);
+            server = new RpcServer(input, output);
+            buildHost = new NetCoreBuildHost(logger, server);
+        }
+        else
+        {
+            var pipeServer = NamedPipeUtil.CreateServer(pipeName, PipeDirection.InOut);
+            await pipeServer.WaitForConnectionAsync().ConfigureAwait(false);
+            server = new RpcServer(pipeServer);
+            buildHost = new NetCoreBuildHost(logger, server);
+        }
+#else
+        var pipeServer = NamedPipeUtil.CreateServer(pipeName, PipeDirection.InOut);
+        await pipeServer.WaitForConnectionAsync().ConfigureAwait(false);
 
         if (PlatformInformation.IsRunningOnMono)
         {
@@ -57,14 +76,20 @@ internal static class Program
         {
             (buildHost, server) = NetFrameworkBuildHost.Create(logger, pipeServer);
         }
-#else
-        server = new RpcServer(pipeServer);
-        buildHost = new NetCoreBuildHost(logger, server);
 #endif
 
         var targetObject = server.AddTarget(buildHost);
         Contract.ThrowIfFalse(targetObject == 0, "The first object registered should have target 0, which is assumed by the client.");
 
+#if !NETFRAMEWORK
+        if (pipeName == "--stdio")
+        {
+            // Give the parent the same bounded startup boundary as pipe connect.
+            using var ready = new StreamWriter(Console.OpenStandardOutput(), JsonSettings.StreamEncoding, bufferSize: 1024, leaveOpen: true);
+            await ready.WriteLineAsync("MSBUILD_BUILDHOST_READY").ConfigureAwait(false);
+            await ready.FlushAsync().ConfigureAwait(false);
+        }
+#endif
         await server.RunAsync().ConfigureAwait(false);
 
         logger.LogInformation("RPC channel closed; process exiting.");

@@ -47,10 +47,18 @@ internal sealed class RpcServer
     {
     }
 
-    public RpcServer(PipeStream stream, RpcMethodInvoker methodInvoker)
+    public RpcServer(PipeStream stream, RpcMethodInvoker methodInvoker) : this(stream, stream, methodInvoker)
     {
-        _streamWriter = new StreamWriter(stream, JsonSettings.StreamEncoding);
-        _streamReader = new StreamReader(stream, JsonSettings.StreamEncoding);
+    }
+
+    public RpcServer(Stream input, Stream output) : this(input, output, new RpcMethodInvoker())
+    {
+    }
+
+    private RpcServer(Stream input, Stream output, RpcMethodInvoker methodInvoker)
+    {
+        _streamWriter = new StreamWriter(output, JsonSettings.StreamEncoding);
+        _streamReader = new StreamReader(input, JsonSettings.StreamEncoding);
         _rpcMethodInvoker = methodInvoker;
     }
 

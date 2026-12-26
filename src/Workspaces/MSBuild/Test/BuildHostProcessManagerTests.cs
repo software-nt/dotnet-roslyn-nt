@@ -4,6 +4,8 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Collections.Immutable;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
@@ -66,6 +68,52 @@ public sealed class BuildHostProcessManagerTests
         Assert.True(BuildHostProcessManager.HasCompatibleDotNetEnvironment(environment, dotnetPath));
         environment.Clear();
         Assert.True(BuildHostProcessManager.HasCompatibleDotNetEnvironment(environment, dotnetPath));
+    }
+
+    [ConditionalFact(typeof(DotNetSdkMSBuildInstalled), typeof(Bitness64))]
+    public async Task StandardIoBuildHostFindsMSBuildAndShutsDown()
+    {
+        using var tempRoot = new TempRoot();
+        var project = tempRoot.CreateDirectory().CreateFile("test.csproj").Path;
+        var startInfo = BuildHostProcessManager.CreateBuildHostStartInfo(BuildHostProcessKind.NetCore, "--stdio", dotnetPath: null);
+        using var process = Process.Start(startInfo);
+        Assert.NotNull(process);
+        var errorOutput = process.StandardError.ReadToEndAsync();
+        RpcClient? client = null;
+        try
+        {
+            var ready = process.StandardOutput.ReadLineAsync();
+            Assert.Same(ready, await Task.WhenAny(ready, Task.Delay(TimeSpan.FromSeconds(20))));
+            Assert.Equal("MSBUILD_BUILDHOST_READY", await ready);
+            client = new RpcClient(process.StandardOutput.BaseStream, process.StandardInput.BaseStream, flushWrites: true);
+            client.Start();
+            var host = new RemoteBuildHost(client);
+            var configure = host.ConfigureGlobalStateAsync([], ImmutableDictionary<string, string>.Empty, binlogPath: null, maxNodeCount: 1, CancellationToken.None);
+            Assert.Same(configure, await Task.WhenAny(configure, Task.Delay(TimeSpan.FromSeconds(20))));
+            await configure;
+            var discovery = host.FindBestMSBuildAsync(project, CancellationToken.None);
+            Assert.Same(discovery, await Task.WhenAny(discovery, Task.Delay(TimeSpan.FromSeconds(20))));
+            var location = await discovery;
+            Assert.NotNull(location);
+            Assert.True(Directory.Exists(location.Path));
+            var shutdown = host.ShutdownAsync(CancellationToken.None);
+            Assert.Same(shutdown, await Task.WhenAny(shutdown, Task.Delay(TimeSpan.FromSeconds(20))));
+            await shutdown;
+            // Closing the request pipe releases any synchronous console read.
+            client.Shutdown();
+            Assert.True(process.WaitForExit(5_000));
+            Assert.Equal(0, process.ExitCode);
+        }
+        finally
+        {
+            if (!process.HasExited)
+            {
+                process.Kill();
+                Assert.True(process.WaitForExit(5_000));
+            }
+            client?.Shutdown();
+            await errorOutput;
+        }
     }
 
     [ConditionalFact(typeof(DotNetSdkMSBuildInstalled), typeof(Bitness64))]
